@@ -330,19 +330,41 @@ def screen_create_order():
     #   Response (JSON): {"order_id": int, "order_number": str}
     # ---------------------------------------------------------------------------
     try:
-        order_id, order_number = db.create_order(
-            customer_id=customer_id,
-            required_date=required_date or None,
-            ship_addr1=ship_addr1,
-            ship_city=ship_city,
-            ship_state=ship_state,
-            ship_zip=ship_zip,
-            notes=notes,
-            entered_by=entered_by,
-            customer_po=customer_po,
-            lines=lines,
+        import json
+        import urllib.request
+        import urllib.error
+
+        body = json.dumps({
+            'customer_id':  customer_id,
+            'required_date': required_date or None,
+            'ship_addr1':   ship_addr1,
+            'ship_city':    ship_city,
+            'ship_state':   ship_state,
+            'ship_zip':     ship_zip,
+            'customer_po':  customer_po,
+            'notes':        notes,
+            'entered_by':   entered_by,
+            'lines':        lines,
+        }).encode('utf-8')
+
+        req = urllib.request.Request(
+            'http://localhost:8001/orders',
+            data=body,
+            headers={'Content-Type': 'application/json'},
+            method='POST',
         )
+        with urllib.request.urlopen(req) as resp:
+            result = json.loads(resp.read().decode('utf-8'))
+
+        order_id     = result['order_id']
+        order_number = result['order_number']
+        credit_balance = result['credit_balance']
         print(f"\n  Order created: {order_number} (ID {order_id})")
+        if credit_balance < 0:
+            print(f"\n  EMERGANCY: Customer is over the Credit Limit! GET MONEY NOW! {credit_balance} ")
+    except urllib.error.HTTPError as e:
+        error_body = json.loads(e.read().decode('utf-8'))
+        print(f"\n  ! Error creating order: {error_body.get('error', str(e))}")
     except Exception as e:
         print(f"\n  ! Error creating order: {e}")
     # ---------------------------------------------------------------------------

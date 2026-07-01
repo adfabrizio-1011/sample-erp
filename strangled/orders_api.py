@@ -110,89 +110,148 @@ def create_order_in_db(payload):
     try:
         customer_id = payload['customer_id']
 
-        # TODO: validate customer exists and is active
-        # cur = conn.execute("SELECT ...", (customer_id,))
-        # customer = cur.fetchone()
-        # if not customer:
-        #     raise ValueError(f"Customer {customer_id} not found")
+        customer = conn.execute(
+            "SELECT customer_id, is_active, credit_limit, credit_used FROM customers WHERE customer_id = ?",
+            (customer_id,)
+        ).fetchone()
+        if not customer:
+            raise ValueError(f"Customer {customer_id} not found")
+        if not customer['is_active']:
+            raise ValueError(f"Customer {customer_id} is not active")
 
         lines = payload.get('lines', [])
         if not lines:
             raise ValueError("Order must have at least one line")
 
-        # TODO: validate each line's item_id exists and qty > 0
-        # for line in lines:
-        #     item = conn.execute("SELECT ...", (line['item_id'],)).fetchone()
-        #     if not item:
-        #         raise ValueError(f"Item {line['item_id']} not found")
-        #     if line['qty_ordered'] <= 0:
-        #         raise ValueError("qty_ordered must be positive")
+        subtotal = 0.0
+        prepared_lines = []
+        for i, line in enumerate(lines):
+            item = conn.execute(
+                "SELECT item_id FROM inventory WHERE item_id = ?",
+                (line['item_id'],)
+            ).fetchone()
+            if not item:
+                raise ValueError(f"Item {line['item_id']} not found")
+            if line['qty_ordered'] <= 0:
+                raise ValueError(f"We do NOT accept returns here! lines[{i}].qty_ordered must be positive.")
 
-        # TODO: calculate subtotal
-        # subtotal = 0.0
-        # prepared_lines = []
-        # for i, line in enumerate(lines):
-        #     ...
+            line_total = line['qty_ordered'] * line['unit_price'] * (1 - line['discount_pct'] / 100.0)
+            subtotal += line_total
+            prepared_lines.append({
+                'line_number':  i + 1,
+                'item_id':      line['item_id'],
+                'qty_ordered':  line['qty_ordered'],
+                'unit_price':   line['unit_price'],
+                'discount_pct': line['discount_pct'],
+                'line_total':   round(line_total, 2),
+            })
 
-        # TODO: calculate tax, freight, total
-        # tax_amount     = round(subtotal * 0.08, 2)
-        # freight_amount = 25.00
-        # total_amount   = round(subtotal + tax_amount + freight_amount, 2)
+        tax_amount     = round(subtotal * 0.08, 2)
+        freight_amount = 25.00
+        total_amount   = round(subtotal + tax_amount + freight_amount, 2)
 
-        # TODO: get next order number
-        # order_number = _get_next_order_number(conn)
+        order_number = _get_next_order_number(conn)
+        order_date   = datetime.date.today().isoformat()
 
-        # TODO: insert into orders table
-        # cur = conn.execute("INSERT INTO orders (...) VALUES (...)", (...))
-        # order_id = cur.lastrowid
+        cur = conn.execute(
+            "INSERT INTO orders "
+            "(order_number, customer_id, order_date, required_date, status, "
+            " ship_addr1, ship_city, ship_state, ship_zip, "
+            " subtotal, tax_amount, freight_amount, total_amount, "
+            " notes, entered_by, customer_po) "
+            "VALUES (?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (order_number, customer_id, order_date, payload.get('required_date'),
+             payload.get('ship_addr1', ''), payload.get('ship_city', ''),
+             payload.get('ship_state', ''), payload.get('ship_zip', ''),
+             round(subtotal, 2), tax_amount, freight_amount, total_amount,
+             payload.get('notes', ''), payload.get('entered_by', 'api'),
+             payload.get('customer_po', ''))
+        )
+        order_id = cur.lastrowid
 
-        # TODO: insert order lines
-        # for line in prepared_lines:
-        #     conn.execute("INSERT INTO order_lines (...) VALUES (...)", (...))
+        for line in prepared_lines:
+            conn.execute(
+                "INSERT INTO order_lines "
+                "(order_id, line_number, item_id, qty_ordered, qty_shipped, "
+                " unit_price, discount_pct, line_total) "
+                "VALUES (?, ?, ?, ?, 0.0, ?, ?, ?)",
+                (order_id, line['line_number'], line['item_id'],
+                 line['qty_ordered'], line['unit_price'],
+                 line['discount_pct'], line['line_total'])
+            )
+            conn.execute(
+                "UPDATE inventory SET qty_reserved = qty_reserved + ? WHERE item_id = ?",
+                (line['qty_ordered'], line['item_id'])
+            )
 
-        # TODO: commit
-        # conn.commit()
-
-        # TODO: return actual values
-        raise NotImplementedError(
-            "create_order_in_db() is not yet implemented. "
-            "This is the exercise: implement this function."
+        # for fun I checked the credit limit and give a message if the customer is over (just to help me understand python better)
+        credit_used    = customer['credit_used'] + total_amount
+        credit_balance = customer['credit_limit'] - credit_used
+        conn.execute(
+            "UPDATE customers SET credit_used = ? WHERE customer_id = ?",
+            (credit_used, customer_id)
         )
 
+        conn.commit()
+        return order_id, order_number, credit_balance
+
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
 
 def get_order_from_db(order_id):
     """
-    STRETCH GOAL: Implement this function.
-
-    Fetch an order by ID. Return a dict suitable for JSON serialisation:
-    {
-        "order_id": int,
-        "order_number": str,
-        "customer_id": int,
-        "order_date": str,
-        "status": str,
-        "total_amount": float,
-        "lines": [
-            {
-                "line_number": int,
-                "item_id": int,
-                "sku": str,
-                "description": str,
-                "qty_ordered": float,
-                "unit_price": float,
-                "discount_pct": float,
-                "line_total": float
-            },
-            ...
-        ]
-    }
-    Return None if the order is not found.
+    Fetch an order by ID. Returns a JSON-serializable dict, or None if not found.
     """
-    # TODO: implement
-    raise NotImplementedError("get_order_from_db() is not yet implemented (stretch goal).")
+    conn = get_db()
+    try:
+        order = conn.execute(
+            "SELECT order_id, order_number, customer_id, order_date, status, "
+            "       subtotal, tax_amount, freight_amount, total_amount "
+            "FROM orders WHERE order_id = ?",
+            (order_id,)
+        ).fetchone()
+        if order is None:
+            return None
+
+        lines = conn.execute(
+            "SELECT l.line_number, l.item_id, i.sku, i.description, "
+            "       l.qty_ordered, l.unit_price, l.discount_pct, l.line_total "
+            "FROM order_lines l "
+            "JOIN inventory i ON i.item_id = l.item_id "
+            "WHERE l.order_id = ? ORDER BY l.line_number",
+            (order_id,)
+        ).fetchall()
+
+        return {
+            'order_id':       order['order_id'],
+            'order_number':   order['order_number'],
+            'customer_id':    order['customer_id'],
+            'order_date':     order['order_date'],
+            'status':         order['status'],
+            'subtotal':       order['subtotal'],
+            'tax_amount':     order['tax_amount'],
+            'freight_amount': order['freight_amount'],
+            'total_amount':   order['total_amount'],
+            'lines': [
+                {
+                    'line_number':  line['line_number'],
+                    'item_id':      line['item_id'],
+                    'sku':          line['sku'],
+                    'description':  line['description'],
+                    'qty_ordered':  line['qty_ordered'],
+                    'unit_price':   line['unit_price'],
+                    'discount_pct': line['discount_pct'],
+                    'line_total':   line['line_total'],
+                }
+                for line in lines
+            ],
+        }
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -341,10 +400,11 @@ class OrdersHandler(BaseHTTPRequestHandler):
                     return
 
                 payload = validate_create_order_payload(raw_body)
-                order_id, order_number = create_order_in_db(payload)
+                order_id, order_number, credit_balance = create_order_in_db(payload)
                 self.send_json(201, {
-                    'order_id':     order_id,
-                    'order_number': order_number,
+                    'order_id':       order_id,
+                    'order_number':   order_number,
+                    'credit_balance': credit_balance,
                 })
 
             except ValueError as e:
